@@ -83,7 +83,7 @@ export async function publish(deps: Deps): Promise<Outcome> {
   }
 
   const pkg = deps.store.readPackage();
-  const state = await getPublishState(pkg.name, resolution.version, resolution.entry, deps.fetch);
+  const state = await getPublishState(pkg.name, tag, resolution.version, resolution.entry, deps.fetch);
 
   meta.versions[tag] = resolution.entry;
   deps.store.writeMeta(meta);
