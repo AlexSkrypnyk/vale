@@ -8,6 +8,10 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: vale-auto-publish
+  cancel-in-progress: false
+
 jobs:
   auto-publish:
     runs-on: ubuntu-latest
@@ -23,22 +27,9 @@ jobs:
 
       - name: Install development dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Check for new version and commit it to metafile
-        # Assigned on its own line so a failing bump.ts fails the step; inside
-        # 'echo' the exit code of the substitution is lost.
+      - name: Configure git identity
         run: |
-          version="$(bun src/bump.ts)"
-          echo "VERSION=${version}" >> "$GITHUB_ENV"
-      - name: Publish to npm
-        run: |
-          if [ -z "${{ env.VERSION }}" ]; then
-            echo "No valid Vale release found; skipping npm publish."
-          else
-            git config --local user.name "Github Action"
-            git config --local user.email "action@github.com"
-            git add meta.json
-            git commit -am "Bump: ${{ env.VERSION }}"
-            pnpm publish --access public --provenance --no-git-checks
-            git push
-          fi
-
+          git config --local user.name "Github Action"
+          git config --local user.email "action@github.com"
+      - name: Publish the latest Vale release
+        run: bun src/publish.ts

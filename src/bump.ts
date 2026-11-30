@@ -5,154 +5,164 @@ import {
   MetaFile,
   NamedSubject,
   Release,
+  ReleaseAsset,
   SkipReason,
+  Success,
   UpstreamAsset,
+  UriSubject,
   VerificationResult,
-  VersionEntry,
 } from "@/src/types";
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
+
 const ASSET_REGEX = /^vale_[^_]+_(.+?)\.(?:tar\.gz|zip)$/;
-const SKIP_THRESHOLD = 3; // maximum amount of times we retry a release before perma skipping
-async function main() {
-  async function getMetaFile(): Promise<MetaFile> {
-    try {
-      return JSON.parse(readFileSync("./meta.json", "utf-8"));
-    } catch {
-      return { versions: {} };
-    }
-  }
+const LATEST_RELEASE_URL = "https://api.github.com/repos/vale-cli/vale/releases/latest";
+const VALID_ARCH = new Set<string>(Object.values(platformMap));
 
-  async function getPackageFile(): Promise<{ version: string }> {
-    return JSON.parse(readFileSync("./package.json", "utf-8"));
-  }
+// Maximum number of failed attempts on a release before it is skipped.
+export const SKIP_THRESHOLD = 3;
 
-  process.on("exit", () => {
-    writeFileSync("./meta.json", JSON.stringify(metaFile, null, 2));
-  });
-
-  async function getVerification(
-    version: string,
-    meta: MetaFile,
-  ): Promise<[true, VerificationResult] | [false, unknown]> {
-    const execFileAsync = promisify(execFile);
-    try {
-      const { stdout } = await execFileAsync("gh", [
-        "release",
-        "verify",
-        version,
-        "-R",
-        "vale-cli/vale",
-        "--format",
-        "json",
-      ]);
-      const json = JSON.parse(stdout) as VerificationResult;
-      return [true, json];
-    } catch (err) {
-      return [false, err];
-    }
-  }
-  async function getLatestVersion(): Promise<Release> {
-    const res = await fetch(
-      "https://api.github.com/repos/vale-cli/vale/releases/latest",
-    );
-    if (res.ok) {
-      return (await res.json()) as Release;
-    } else {
-      if (res.status === 403 || res.status === 401 || res.status === 404) {
-        throw new Error("Vale repository unreachable, verify the URL.");
-      }
-      console.warn(
-        `Failed to get latest version, server responded with code ${res.status} - ${res.statusText}`,
-      );
-      process.exit(0);
-    }
-  }
-
-  function fail(entry: Failure | undefined, reason: SkipReason): Failure {
-    if (entry) {
-      return {
-        skip: reason,
-        skip_count: (entry.skip_count ?? 0) + 1,
-      };
-    }
-    return {
-      skip: reason,
-      skip_count: 1,
-    };
-  }
-
-  const metaFile = await getMetaFile();
-  const packageFile = await getPackageFile();
-  const release = await getLatestVersion();
-  const old = metaFile.versions[release.tag_name] as Failure | undefined;
-  if (
-    release.tag_name in metaFile.versions &&
-    (Object.hasOwn(old!, "bins") ||
-      (old as Failure).skip_count >= SKIP_THRESHOLD)
-  ) {
-    // either we've already released this version or we want to skip it
-    return;
-  }
-  const [verified, result] = await getVerification(release.tag_name, metaFile);
-  if (!verified) {
-    metaFile.versions[release.tag_name] = fail(old, SkipReason.UNVERIFIED);
-    console.error(
-      `Verification failed on release ${release.tag_name}. Output: ${JSON.stringify(result)}`,
-    );
-    return;
-  }
-  const VALID_ARCH = new Set(Object.values(platformMap));
-  const bins: Partial<Record<UpstreamAsset, Binary>> = {};
-  const assetChecksums: Partial<Record<UpstreamAsset, string>> = {};
-  for (const subject of result.verificationResult.statement.subject) {
-    if (Object.hasOwn(subject, "uri")) continue;
-    const namedSubject = subject as NamedSubject;
-    if (namedSubject.name.endsWith("_checksums.txt")) continue;
-    const match = namedSubject.name.match(ASSET_REGEX);
-    // Releases also carry assets this package does not ship, such as the wasm
-    // build and grammars; a missing platform archive fails the check below.
-    if (match && VALID_ARCH.has(match[1] as UpstreamAsset)) {
-      const arch = match[1] as UpstreamAsset;
-      assetChecksums[arch] = namedSubject.digest.sha256;
-    }
-  }
-  if (Object.entries(assetChecksums).length !== VALID_ARCH.size) {
-    metaFile["versions"][release.tag_name] = fail(old, SkipReason.INCOMPLETE);
-
-    throw new Error(
-      "Failed to get all binary checksums. Collected:\n" +
-        JSON.stringify(assetChecksums, null, 2),
-    );
-  }
-
-  release.assets.forEach((asset) => {
-    const match = asset.name.match(ASSET_REGEX);
-    if (match && VALID_ARCH.has(match[1] as UpstreamAsset)) {
-      const arch = match[1] as UpstreamAsset;
-      bins[arch] = {
-        url: asset.url,
-        checksum: assetChecksums[arch]!,
-        size: asset.size,
-      };
-    }
-  });
-  if (Object.keys(bins).length !== VALID_ARCH.size) {
-    metaFile["versions"][release.tag_name] = fail(old, SkipReason.INCOMPLETE);
-    throw new Error(
-      "Missing binaries from response. Got: " + JSON.stringify(bins),
-    );
-  }
-  const version = {
-    skip: false,
-    bins,
-  } as VersionEntry;
-  metaFile.versions[release.tag_name] = version;
-  packageFile.version = release.tag_name.replace(/^v/, "");
-  writeFileSync("./package.json", JSON.stringify(packageFile, null, 2) + "\n");
-  writeFileSync("./meta.json", JSON.stringify(metaFile, null, 2) + "\n");
-  process.stdout.write(release.tag_name.replace(/^v/, ""));
+export class UpstreamError extends Error {
+  override name = "UpstreamError";
 }
 
-main();
+export type ReleaseSource = {
+  getLatestRelease(): Promise<Release>;
+  verifyRelease(tag: string): Promise<VerificationResult>;
+};
+
+export type Resolution =
+  | { kind: "published"; tag: string }
+  | { kind: "quarantined"; tag: string; entry: Failure }
+  | { kind: "failed"; tag: string; entry: Failure; message: string }
+  | { kind: "ready"; tag: string; version: string; entry: Success };
+
+function toVersion(tag: string): string {
+  return tag.replace(/^v/, "");
+}
+
+function platformOf(name: string): UpstreamAsset | null {
+  const match = name.match(ASSET_REGEX);
+
+  if (!match || !VALID_ARCH.has(match[1])) {
+    return null;
+  }
+
+  return match[1] as UpstreamAsset;
+}
+
+function fail(previous: Failure | undefined, reason: SkipReason): Failure {
+  return { skip: reason, skip_count: (previous?.skip_count ?? 0) + 1 };
+}
+
+// Releases also carry assets this package does not ship, such as the wasm
+// build and grammars, so only the 6 platform archives are collected.
+export function collectChecksums(subjects: Array<NamedSubject | UriSubject>): Partial<Record<UpstreamAsset, string>> {
+  const checksums: Partial<Record<UpstreamAsset, string>> = {};
+
+  for (const subject of subjects) {
+    if (!("name" in subject)) {
+      continue;
+    }
+
+    const platform = platformOf(subject.name);
+
+    if (platform) {
+      checksums[platform] = subject.digest.sha256;
+    }
+  }
+
+  return checksums;
+}
+
+export function collectBins(assets: ReleaseAsset[], checksums: Partial<Record<UpstreamAsset, string>>): Partial<Record<UpstreamAsset, Binary>> {
+  const bins: Partial<Record<UpstreamAsset, Binary>> = {};
+
+  for (const asset of assets) {
+    const platform = platformOf(asset.name);
+
+    if (platform && checksums[platform]) {
+      bins[platform] = { url: asset.url, checksum: checksums[platform], size: asset.size };
+    }
+  }
+
+  return bins;
+}
+
+export async function resolveRelease(meta: MetaFile, source: ReleaseSource): Promise<Resolution> {
+  const release = await source.getLatestRelease();
+  const tag = release.tag_name;
+  const existing = meta.versions[tag];
+
+  if (existing?.skip === false) {
+    return { kind: "published", tag };
+  }
+
+  const previous = existing as Failure | undefined;
+
+  if (previous && previous.skip_count >= SKIP_THRESHOLD) {
+    return { kind: "quarantined", tag, entry: previous };
+  }
+
+  let verification: VerificationResult;
+
+  try {
+    verification = await source.verifyRelease(tag);
+  }
+  catch (error) {
+    return { kind: "failed", tag, entry: fail(previous, SkipReason.UNVERIFIED), message: `Verification failed on release ${tag}: ${errorMessage(error)}` };
+  }
+
+  const checksums = collectChecksums(verification.verificationResult.statement.subject);
+
+  if (Object.keys(checksums).length !== VALID_ARCH.size) {
+    return { kind: "failed", tag, entry: fail(previous, SkipReason.INCOMPLETE), message: `Attestation of release ${tag} lacks platform archives. Collected: ${JSON.stringify(checksums)}` };
+  }
+
+  const bins = collectBins(release.assets, checksums);
+
+  if (Object.keys(bins).length !== VALID_ARCH.size) {
+    return { kind: "failed", tag, entry: fail(previous, SkipReason.INCOMPLETE), message: `Release ${tag} lacks platform archives. Collected: ${JSON.stringify(bins)}` };
+  }
+
+  return { kind: "ready", tag, version: toVersion(tag), entry: { skip: false, bins: bins as Success["bins"] } };
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function createGitHubSource(fetchFn: typeof fetch = fetch, token = process.env.GITHUB_TOKEN): ReleaseSource {
+  const execFileAsync = promisify(execFile);
+
+  return {
+    async getLatestRelease() {
+      const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
+
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      let res: Response;
+
+      try {
+        res = await fetchFn(LATEST_RELEASE_URL, { headers });
+      }
+      catch (error) {
+        throw new UpstreamError(`Failed to reach the GitHub API: ${errorMessage(error)}`);
+      }
+
+      if (!res.ok) {
+        throw new UpstreamError(`Failed to get the latest Vale release: ${res.status} ${res.statusText}`);
+      }
+
+      return (await res.json()) as Release;
+    },
+
+    async verifyRelease(tag) {
+      const { stdout } = await execFileAsync("gh", ["release", "verify", tag, "-R", "vale-cli/vale", "--format", "json"]);
+
+      return JSON.parse(stdout) as VerificationResult;
+    },
+  };
+}
