@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "prepack": "tsdown",
-    "postinstall": "node dist/index.cjs"
+    "postinstall": "node dist/index.cjs",
+    "test": "bun test"
   },
   "files": [
     "dist/index.cjs",
